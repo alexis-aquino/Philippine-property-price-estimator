@@ -11,6 +11,9 @@ import matplotlib.pyplot as plt
 import seaborn as sns
 from pathlib import Path
 
+from property_features import add_listing_columns, build_features
+from train_model import DATA_FILE, MODEL_FILE, train
+
 # ============================================================================
 # PAGE CONFIG
 # ============================================================================
@@ -24,22 +27,21 @@ st.set_page_config(
 # ============================================================================
 # LOAD MODEL & DATA
 # ============================================================================
-@st.cache_resource
-def load_model():
-    with open('model.pkl', 'rb') as f:
-        return pickle.load(f)
-
-@st.cache_resource
-def load_metadata():
-    with open('metadata.pkl', 'rb') as f:
+@st.cache_resource(show_spinner="Training the model for the first time...")
+def load_bundle():
+    # model.pkl is not on GitHub, so build it on the first run.
+    if not Path(MODEL_FILE).exists():
+        return train()
+    with open(MODEL_FILE, 'rb') as f:
         return pickle.load(f)
 
 @st.cache_data
 def load_data():
-    return pd.read_csv('lamudi_features.csv')
+    return add_listing_columns(pd.read_csv(DATA_FILE))
 
-model = load_model()
-metadata = load_metadata()
+bundle = load_bundle()
+model = bundle['model']
+test = bundle['test']
 df = load_data()
 
 # ============================================================================
@@ -65,9 +67,9 @@ if page == "🎯 Price Predictor":
     with col1:
         st.subheader("Property Details")
 
-        bedrooms = st.slider("Bedrooms", min_value=1, max_value=6, value=2, step=1)
-        bathrooms = st.slider("Bathrooms", min_value=1, max_value=4, value=1, step=1)
-        floor_area = st.number_input("Floor Area (sqm)", min_value=20, max_value=200, value=50, step=5)
+        bedrooms = st.slider("Bedrooms", min_value=1, max_value=5, value=2, step=1)
+        bathrooms = st.slider("Bathrooms", min_value=1, max_value=6, value=1, step=1)
+        floor_area = st.number_input("Floor Area (sqm)", min_value=17, max_value=435, value=50, step=5)
         city = st.selectbox("City", sorted(df['city'].unique()))
 
         st.markdown("**Amenities**")
@@ -81,20 +83,13 @@ if page == "🎯 Price Predictor":
 
         # Get city-specific stats
         city_data = df[df['city'] == city]
-        lat = st.number_input(
-            "Latitude",
-            min_value=14.0,
-            max_value=15.0,
-            value=float(city_data['latitude'].median()),
-            step=0.001
+        neighborhood = st.selectbox(
+            "Neighborhood", city_data['neighborhood'].value_counts().index,
+            help="Most common neighborhoods first"
         )
-        lon = st.number_input(
-            "Longitude",
-            min_value=120.5,
-            max_value=121.5,
-            value=float(city_data['longitude'].median()),
-            step=0.001
-        )
+        area_data = city_data[city_data['neighborhood'] == neighborhood]
+        if len(area_data) < 5:
+            st.caption(f"Only {len(area_data)} listing(s) here, so the estimate is less certain.")
 
         st.markdown("**Market Context**")
         median_price_city = city_data['price'].median()
@@ -106,61 +101,22 @@ if page == "🎯 Price Predictor":
     # ====================================================================
     # MAKE PREDICTION
     # ====================================================================
-    if st.button("🔮 Predict Price", use_container_width=True):
-        from geopy.distance import geodesic
-
-        # Calculate distances
-        BGC_CENTER = (14.5547, 121.0486)
-        MAKATI_CBD = (14.5547, 121.0244)
-        ORTIGAS_CENTER = (14.5875, 121.0603)
-
-        def calc_distance(lat, lon, landmark):
-            try:
-                return geodesic((lat, lon), landmark).km
-            except:
-                return None
-
-        dist_to_bgc = calc_distance(lat, lon, BGC_CENTER)
-        dist_to_makati = calc_distance(lat, lon, MAKATI_CBD)
-        dist_to_ortigas = calc_distance(lat, lon, ORTIGAS_CENTER)
-        dist_to_nearest = min([dist_to_bgc, dist_to_makati, dist_to_ortigas])
-
-        # Price per sqm estimate
-        price_per_sqm = median_sqm_city
-
-        # Aggregate features
-        city_listing_count = len(city_data)
-
-        # Prepare features in same order as model
-        features = {
+    if st.button("🔮 Predict Price"):
+        listing = pd.DataFrame([{
             'bedrooms': bedrooms,
             'bathrooms': bathrooms,
             'floor_area': floor_area,
-            'price_per_sqm': price_per_sqm,
-            'dist_to_bgc': dist_to_bgc,
-            'dist_to_makati': dist_to_makati,
-            'dist_to_ortigas': dist_to_ortigas,
-            'dist_to_nearest_cbd': dist_to_nearest,
-            'city_median_price': median_price_city,
-            'city_median_price_per_sqm': median_sqm_city,
-            'city_listing_count': city_listing_count,
+            'city': city,
+            'neighborhood': neighborhood,
+            'latitude': area_data['latitude'].median(),
+            'longitude': area_data['longitude'].median(),
             'has_pool': int(has_pool),
             'has_gym': int(has_gym),
             'has_parking': int(has_parking),
             'has_balcony': int(has_balcony),
-        }
-
-        # Add one-hot encoded city features
-        for col in metadata['city_cols']:
-            city_name = col.replace('city_', '')
-            features[col] = 1 if city_name == city else 0
-
-        # Create dataframe in correct feature order
-        X_pred = pd.DataFrame([features])[metadata['feature_cols']]
-
-        # Predict
-        log_price_pred = model.predict(X_pred)[0]
-        price_pred = np.expm1(log_price_pred)
+        }])
+        price_pred = float(np.exp(model.predict(build_features(listing))[0]))
+        low, high = (price_pred * r for r in bundle['range'])
 
         # Display result
         st.success("✅ Prediction complete!")
@@ -183,9 +139,9 @@ if page == "🎯 Price Predictor":
 
         with pred_col3:
             st.metric(
-                "Confidence",
-                f"{metadata['test_r2']*100:.1f}%",
-                help="Model R² score on test data"
+                "Likely Range",
+                f"₱{low/1e6:.1f}M - ₱{high/1e6:.1f}M",
+                help="About 8 in 10 test listings were priced inside their range"
             )
 
         # Comparison with city stats
@@ -280,7 +236,7 @@ elif page == "📊 Data Explorer":
         plt.tight_layout()
         st.pyplot(fig)
 
-        st.dataframe(city_stats, use_container_width=True)
+        st.dataframe(city_stats)
 
     with tab3:
         df['size_label'] = pd.cut(
@@ -302,9 +258,11 @@ elif page == "📊 Data Explorer":
 
     with tab4:
         numeric_cols = ['price', 'floor_area', 'bedrooms', 'bathrooms', 'price_per_sqm',
-                       'dist_to_nearest_cbd', 'city_listing_count']
+                       'dist_to_nearest_cbd']
 
-        corr_matrix = df[numeric_cols].corr()
+        with_distance = df.assign(
+            dist_to_nearest_cbd=build_features(df)['dist_to_nearest_cbd'])
+        corr_matrix = with_distance[numeric_cols].corr()
 
         fig, ax = plt.subplots(figsize=(10, 8))
         sns.heatmap(corr_matrix, annot=True, fmt='.2f', cmap='coolwarm', center=0,
@@ -322,64 +280,46 @@ elif page == "📈 Model Insights":
     col1, col2, col3, col4 = st.columns(4)
 
     with col1:
-        st.metric("Model Type", metadata['model_name'])
+        st.metric("Test R²", f"{test['r2_log']:.2f}", help="On log price. 1.0 is perfect.")
 
     with col2:
-        st.metric("Test R² Score", f"{metadata['test_r2']:.4f}", help="Higher is better (max 1.0)")
+        st.metric("Typical Error", f"{test['median_pct_error']:.0%}",
+                  help="Half of the test listings were closer than this")
 
     with col3:
-        st.metric("Test MAE", f"₱{np.expm1(metadata['test_mae']):,.0f}")
+        st.metric("Mean Error", f"₱{test['mae']/1e6:.1f}M",
+                  help="Pulled up by a few very expensive condos")
 
     with col4:
-        st.metric("Training Samples", f"{len(df)}")
+        st.metric("Simple Rule's Error", f"{bundle['baseline']['median_pct_error']:.0%}",
+                  help="Floor area x the city's median price per sqm")
 
     st.markdown("---")
 
     st.subheader("Feature Importance")
-    st.markdown("Top features that influence price predictions:")
+    st.markdown("How much the test score drops when each input is shuffled:")
 
-    importance_df = pd.DataFrame({
-        'Feature': metadata['feature_cols'],
-    })
-
-    # Calculate importance using model
-    importance_scores = model.feature_importances_
-    importance_df['Importance'] = importance_scores
-    importance_df = importance_df.sort_values('Importance', ascending=False).head(15)
+    importance_df = bundle['importance'].head(10).rename_axis('Feature').reset_index(name='Importance')
 
     fig, ax = plt.subplots(figsize=(10, 6))
     ax.barh(range(len(importance_df)), importance_df['Importance'], color='#4ECDC4', alpha=0.8, edgecolor='black')
     ax.set_yticks(range(len(importance_df)))
     ax.set_yticklabels(importance_df['Feature'])
     ax.set_xlabel('Importance Score', fontsize=11, fontweight='bold')
-    ax.set_title('Top 15 Features by Importance', fontsize=13, fontweight='bold')
+    ax.set_title('Top 10 Features by Importance', fontsize=13, fontweight='bold')
     ax.invert_yaxis()
     ax.grid(axis='x', alpha=0.3)
     plt.tight_layout()
     st.pyplot(fig)
 
     st.markdown("---")
-    st.subheader("Key Findings")
-
-    col1, col2 = st.columns(2)
-
-    with col1:
-        st.markdown("""
-        **Strong Predictors:**
-        - 📐 **Floor Area**: Largest impact on price
-        - 💰 **Price per sqm**: Market rate indicator
-        - 📍 **Location**: Distance to CBDs matters
-        - 🏙️ **City**: Different cities have different price levels
-        """)
-
-    with col2:
-        st.markdown(f"""
-        **Model Quality:**
-        - ✅ R² = {metadata['test_r2']:.4f} (explains {metadata['test_r2']*100:.1f}% of price variation)
-        - ✅ Very low RMSE on log scale ({metadata['test_rmse']:.4f})
-        - ✅ Good generalization (no overfitting)
-        - ✅ Trained on {len(df)} real Metro Manila listings
-        """)
+    st.subheader("How It Was Tested")
+    st.markdown(f"""
+    - Tested on **{bundle['n_test']} listings** the model never saw, after training on {bundle['n_train']}.
+    - Repeated ads of the same unit were kept together, so the model was never tested on a copy.
+    - Price per sqm is **not** an input, because price per sqm x floor area is the price itself.
+    - Prices are **asking prices**, not final sale prices.
+    """)
 
 # ============================================================================
 # PAGE 4: ABOUT
@@ -387,65 +327,32 @@ elif page == "📈 Model Insights":
 elif page == "ℹ️ About":
     st.title("ℹ️ About This Project")
 
-    st.markdown("""
+    st.markdown(f"""
     ## Philippine Property Price Estimator
 
-    An end-to-end machine learning project predicting condo prices in Metro Manila.
+    An end-to-end machine learning project that estimates condo asking prices in Metro Manila.
 
     ### 📊 Dataset
-    - **Source**: Lamudi.com.ph (Leading PH real estate platform)
-    - **Listings**: 1,380 cleaned condo listings
-    - **Location**: Metro Manila (13 cities)
-    - **Features**: 31 engineered features per property
+    - **Source**: Lamudi.com.ph
+    - **Listings**: {len(df):,} cleaned condo listings in {df['city'].nunique()} cities
+    - **Cities**: {', '.join(sorted(df['city'].unique()))}
 
     ### 🔧 Tech Stack
     - **Web Scraping**: Playwright, BeautifulSoup4
     - **Data Processing**: Pandas, NumPy
-    - **Feature Engineering**: Geopy (distance calculations), one-hot encoding
     - **Modeling**: Scikit-learn Gradient Boosting
     - **Dashboard**: Streamlit
 
-    ### 🏗️ Project Phases
-    1. ✅ **Data Scraping** - 50 pages of Lamudi listings
-    2. ✅ **Data Cleaning** - Outlier removal, 96.3% price extraction rate
-    3. ✅ **Feature Engineering** - 31 engineered features
-    4. ✅ **Model Training** - Gradient Boosting with 99.36% accuracy
-    5. ✅ **Dashboard** - Interactive Streamlit app
+    ### 📈 Performance on Unseen Listings
+    - **R²**: {test['r2_log']:.2f} on log price
+    - **Typical (median) error**: {test['median_pct_error']:.0%}
 
-    ### 🎯 Model Features
+    ### ⚠️ Limits
+    - Estimates are for learning, not for investment decisions.
+    - Expensive condos and areas with few listings are harder to estimate.
+    - Building age, floor level, view and furnishing are not included.
 
-    **Property Features:**
-    - Bedrooms, bathrooms, floor area
-    - Amenities (pool, gym, parking, balcony)
-    - Property condition indicators
-
-    **Location Features:**
-    - GPS coordinates (latitude, longitude)
-    - Distance to key business districts (BGC, Makati, Ortigas)
-    - City-level market statistics
-
-    ### 📈 Performance
-    - **R² Score**: 0.9936 (test set)
-    - **Mean Absolute Error**: ≈ ₱200K
-    - **Training Samples**: 1,104
-    - **Test Samples**: 276
-
-    ### 📍 Coverage
-    Cities included: Makati, Taguig, BGC, Quezon City, Pasig, Mandaluyong,
-    Parañaque, Manila, Marikina, Pasay, San Juan, Las Piñas, Pateros
-
-    ### 🚀 Future Enhancements
-    - Real-time price scraping
-    - Market trend analysis
-    - Portfolio analysis for investors
-    - API endpoint for automated predictions
-    - Price forecast model
-
-    ---
-
-    **Built with ❤️ for the PH real estate market**
-
-    [GitHub Repo](https://github.com/alexis-aquino/philippine-property-price-estimator)
+    [GitHub Repo](https://github.com/alexis-aquino/Philippine-property-price-estimator)
     """)
 
 # ============================================================================
@@ -455,7 +362,7 @@ st.markdown("---")
 st.markdown(
     "<div style='text-align: center; color: #666; font-size: 12px;'>"
     "Philippine Property Price Estimator | Built with Streamlit | "
-    f"Model: {metadata['model_name']} (R² = {metadata['test_r2']:.4f})"
+    f"Gradient Boosting (test R² = {test['r2_log']:.2f})"
     "</div>",
     unsafe_allow_html=True
 )

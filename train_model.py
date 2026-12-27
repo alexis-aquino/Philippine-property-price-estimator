@@ -1,123 +1,112 @@
-"""
-Train XGBoost model for Philippine property price prediction.
-Saves the model and preprocessing info for Streamlit app to use.
+"""Train and honestly evaluate the Metro Manila condo price model.
+
+Run:  python train_model.py
+Saves model.pkl, which holds the model and its test results for app.py.
 """
 
-import pandas as pd
-import numpy as np
 import pickle
-import warnings
-from sklearn.model_selection import train_test_split
-from sklearn.preprocessing import StandardScaler
+
+import numpy as np
+import pandas as pd
+from sklearn.compose import ColumnTransformer
 from sklearn.ensemble import GradientBoostingRegressor
-from sklearn.metrics import mean_absolute_error, mean_squared_error, r2_score
+from sklearn.inspection import permutation_importance
+from sklearn.metrics import mean_absolute_error, r2_score
+from sklearn.model_selection import GroupKFold, GroupShuffleSplit, cross_val_predict
+from sklearn.pipeline import Pipeline
+from sklearn.preprocessing import OneHotEncoder
 
-warnings.filterwarnings('ignore')
-
-print("=" * 60)
-print("Training XGBoost Model for Philippine Property Prices")
-print("=" * 60)
-
-# Load featured data
-df = pd.read_csv("lamudi_features.csv")
-print(f"\nDataset shape: {df.shape}")
-
-# Select features for modeling
-feature_cols = [
-    'bedrooms', 'bathrooms', 'floor_area', 'price_per_sqm',
-    'dist_to_bgc', 'dist_to_makati', 'dist_to_ortigas', 'dist_to_nearest_cbd',
-    'city_median_price', 'city_median_price_per_sqm', 'city_listing_count',
-    'has_pool', 'has_gym', 'has_parking', 'has_balcony'
-]
-
-# Add one-hot encoded city columns
-city_cols = [col for col in df.columns if col.startswith('city_')]
-feature_cols.extend(city_cols)
-
-X = df[feature_cols].copy()
-y = df['log_price'].copy()  # Target is log-transformed price
-
-print(f"\nFeatures: {len(feature_cols)}")
-print(f"Target variable: log_price")
-print(f"Missing values in X: {X.isnull().sum().sum()}")
-
-# Handle any remaining missing values
-X = X.fillna(X.median(numeric_only=True))
-
-# Split data
-X_train, X_test, y_train, y_test = train_test_split(
-    X, y, test_size=0.2, random_state=42
+from property_features import (
+    CATEGORICAL, NUMERIC, add_listing_columns, build_features, listing_groups,
 )
 
-print(f"\nTrain set: {X_train.shape[0]} samples")
-print(f"Test set: {X_test.shape[0]} samples")
+DATA_FILE = "lamudi_modeling_ready.csv"
+MODEL_FILE = "model.pkl"
+SEED = 42
 
-# Train Gradient Boosting model
-print("\nTraining Gradient Boosting model...")
-model = GradientBoostingRegressor(
-    n_estimators=200,
-    max_depth=7,
-    learning_rate=0.05,
-    subsample=0.8,
-    random_state=42,
-    verbose=0
-)
 
-model.fit(X_train, y_train)
+def make_model():
+    # Encoding is inside the pipeline, so it only ever learns from training rows.
+    encode = ColumnTransformer([
+        ("place", OneHotEncoder(handle_unknown="infrequent_if_exist",
+                                min_frequency=5, sparse_output=False), CATEGORICAL),
+        ("numbers", "passthrough", NUMERIC),
+    ])
+    return Pipeline([
+        ("encode", encode),
+        ("model", GradientBoostingRegressor(
+            n_estimators=300, max_depth=4, learning_rate=0.05,
+            subsample=0.8, min_samples_leaf=5, random_state=SEED)),
+    ])
 
-# Evaluate
-y_train_pred = model.predict(X_train)
-y_test_pred = model.predict(X_test)
 
-train_mae = mean_absolute_error(y_train, y_train_pred)
-test_mae = mean_absolute_error(y_test, y_test_pred)
-train_rmse = np.sqrt(mean_squared_error(y_train, y_train_pred))
-test_rmse = np.sqrt(mean_squared_error(y_test, y_test_pred))
-train_r2 = r2_score(y_train, y_train_pred)
-test_r2 = r2_score(y_test, y_test_pred)
+def score(actual_price, predicted_price):
+    error = np.abs(predicted_price - actual_price)
+    return {
+        "r2_log": r2_score(np.log(actual_price), np.log(predicted_price)),
+        "r2_peso": r2_score(actual_price, predicted_price),
+        "mae": mean_absolute_error(actual_price, predicted_price),
+        "median_error": float(np.median(error)),
+        "median_pct_error": float(np.median(error / actual_price)),
+    }
 
-print("\n" + "=" * 60)
-print("MODEL PERFORMANCE")
-print("=" * 60)
-print(f"\nTraining Set:")
-print(f"  MAE:  ₱{np.expm1(train_mae):,.0f}")
-print(f"  RMSE: {train_rmse:.4f} (log scale)")
-print(f"  R²:   {train_r2:.4f}")
 
-print(f"\nTest Set:")
-print(f"  MAE:  ₱{np.expm1(test_mae):,.0f}")
-print(f"  RMSE: {test_rmse:.4f} (log scale)")
-print(f"  R²:   {test_r2:.4f}")
+def city_rate_baseline(train, test):
+    """Simple rule to beat: floor area x the city's median price per sqm."""
+    rate = (train["price"] / train["floor_area"]).groupby(train["city"]).median()
+    overall = (train["price"] / train["floor_area"]).median()
+    return (test["city"].map(rate).fillna(overall) * test["floor_area"]).to_numpy()
 
-# Feature importance
-print("\n" + "=" * 60)
-print("TOP 10 MOST IMPORTANT FEATURES")
-print("=" * 60)
-importance_df = pd.DataFrame({
-    'feature': feature_cols,
-    'importance': model.feature_importances_
-}).sort_values('importance', ascending=False)
 
-for idx, row in importance_df.head(10).iterrows():
-    print(f"{row['feature']:30s} {row['importance']:.4f}")
+def train(data_file=DATA_FILE, model_file=MODEL_FILE):
+    df = add_listing_columns(pd.read_csv(data_file))
+    X, y, groups = build_features(df), np.log(df["price"]), listing_groups(df)
 
-# Save model and metadata
-metadata = {
-    'feature_cols': feature_cols,
-    'city_cols': city_cols,
-    'model_name': 'Gradient Boosting',
-    'train_r2': train_r2,
-    'test_r2': test_r2,
-    'test_mae': test_mae,
-    'test_rmse': test_rmse
-}
+    # Repeated ads of the same unit stay together, never in both train and test.
+    train_i, test_i = next(GroupShuffleSplit(
+        n_splits=1, test_size=0.2, random_state=SEED).split(X, y, groups))
 
-with open('model.pkl', 'wb') as f:
-    pickle.dump(model, f)
+    # Cross-validation on the training part only.
+    cv = GroupKFold(5).split(X.iloc[train_i], y.iloc[train_i], groups[train_i])
+    cv_log = cross_val_predict(make_model(), X.iloc[train_i], y.iloc[train_i], cv=list(cv))
+    ratio = np.exp(y.iloc[train_i] - cv_log)  # actual / predicted
 
-with open('metadata.pkl', 'wb') as f:
-    pickle.dump(metadata, f)
+    model = make_model().fit(X.iloc[train_i], y.iloc[train_i])
+    test_price = df["price"].iloc[test_i].to_numpy()
+    test_pred = np.exp(model.predict(X.iloc[test_i]))
+    low, high = np.quantile(ratio, [0.10, 0.90])
 
-print("\n✅ Model saved to model.pkl")
-print("✅ Metadata saved to metadata.pkl")
-print("\nReady for Streamlit app!")
+    importance = permutation_importance(
+        model, X.iloc[test_i], y.iloc[test_i], n_repeats=10, random_state=SEED)
+
+    bundle = {
+        # The saved model is refitted on every listing after testing.
+        "model": make_model().fit(X, y),
+        "test": score(test_price, test_pred),
+        "cv": score(df["price"].iloc[train_i].to_numpy(), np.exp(cv_log)),
+        "baseline": score(test_price, city_rate_baseline(df.iloc[train_i], df.iloc[test_i])),
+        "range": (float(low), float(high)),
+        "range_coverage": float(np.mean(
+            (test_price >= test_pred * low) & (test_price <= test_pred * high))),
+        "importance": pd.Series(importance.importances_mean, X.columns)
+                        .sort_values(ascending=False),
+        "n_train": len(train_i), "n_test": len(test_i), "n_units": len(set(groups)),
+    }
+    with open(model_file, "wb") as f:
+        pickle.dump(bundle, f)
+    return bundle
+
+
+if __name__ == "__main__":
+    b = train()
+    print(f"{b['n_train']} training ads, {b['n_test']} test ads, {b['n_units']} distinct units\n")
+    for name in ("baseline", "cv", "test"):
+        s = b[name]
+        print(f"{name:9s} R2 (log) {s['r2_log']:.3f} | R2 (peso) {s['r2_peso']:.3f} | "
+              f"mean error PHP {s['mae']:,.0f} | median error PHP {s['median_error']:,.0f} "
+              f"({s['median_pct_error']:.1%})")
+    print(f"\n80% range: {b['range'][0]:.2f}x to {b['range'][1]:.2f}x of the estimate; "
+          f"covered {b['range_coverage']:.0%} of test prices")
+    print("\nMost important inputs (permutation importance):")
+    print(b["importance"].head(8).round(3).to_string())
+    print(f"\nSaved {MODEL_FILE}")
